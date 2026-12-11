@@ -68,7 +68,7 @@
 
 - name: Connexion au tailnet (prévu)
   ansible.builtin.debug:
-    msg: "→ connexion au tailnet sous le nom « {{ hs_host_name }} »"
+    msg: "→ connexion au tailnet sous le nom « {{ hs_host_name }} »{{ (' avec le tag ' ~ hs_ts_tags) if (hs_ts_tags | default('')) | length > 0 else '' }}"
   changed_when: true
   when: ansible_check_mode and ts_backend != "Running" and (hs_ts_authkey | default('')) | length > 0
 
@@ -76,5 +76,6 @@
   become: true
   ansible.builtin.command: >-
     {{ hs_tailscale }} up --auth-key={{ hs_ts_authkey }} --hostname={{ hs_host_name }}
+    {{ ('--advertise-tags=' ~ hs_ts_tags) if (hs_ts_tags | default('')) | length > 0 else '' }}
   no_log: true
   when: not ansible_check_mode and ts_backend != "Running" and (hs_ts_authkey | default('')) | length > 0
