@@ -1,0 +1,56 @@
+- name: Supprimer les anciens services de l'installation manuelle
+  become: true
+  ansible.builtin.shell: |
+    if [ -f "/Library/LaunchDaemons/{{ item }}.plist" ]; then
+      launchctl bootout "system/{{ item }}" 2>/dev/null || true
+      rm -f "/Library/LaunchDaemons/{{ item }}.plist"
+      echo removed
+    fi
+  loop: "{{ hs_legacy_labels }}"
+  register: legacy
+  changed_when: "'removed' in legacy.stdout"
+
+- name: Lire les réglages d'énergie
+  ansible.builtin.command: pmset -g
+  register: pmset_g
+  changed_when: false
+
+- name: Désactiver la veille (même capot fermé)
+  become: true
+  ansible.builtin.command: pmset -a sleep 0 disablesleep 1 displaysleep 10 womp 1 powernap 0
+  when: >-
+    pmset_g.stdout is not search('SleepDisabled[ \t]+1')
+    or pmset_g.stdout is not search('(?m)^[ \t]*sleep[ \t]+0([ \t]|$)')
+    or pmset_g.stdout is not search('(?m)^[ \t]*powernap[ \t]+0([ \t]|$)')
+
+- name: Réappliquer l'anti-veille à chaque démarrage
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/launchd.yml"
+  vars:
+    ld_label: com.homeserver.pmset
+    ld_template: "{{ role_path }}/templates/com.homeserver.pmset.plist.j2"
+
+- name: Nom réseau du Mac
+  become: true
+  ansible.builtin.shell: |
+    changed=0
+    for k in ComputerName LocalHostName HostName; do
+      if [ "$(scutil --get $k 2>/dev/null)" != "{{ hs_host_name }}" ]; then
+        scutil --set $k "{{ hs_host_name }}"; changed=1
+      fi
+    done
+    echo $changed
+  register: hn
+  changed_when: hn.stdout == "1"
+  when: hs_set_hostname | bool
+
+- name: Mises à jour macOS manuelles (réponses de sécurité automatiques)
+  become: true
+  community.general.osx_defaults:
+    domain: /Library/Preferences/com.apple.SoftwareUpdate
+    key: "{{ item.key }}"
+    type: bool
+    value: "{{ item.value }}"
+  loop:
+    - { key: AutomaticallyInstallMacOSUpdates, value: false }
+    - { key: CriticalUpdateInstall, value: true }
+    - { key: ConfigDataInstall, value: true }

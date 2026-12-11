@@ -1,0 +1,51 @@
+- name: Au moins une clé SSH fournie
+  ansible.builtin.assert:
+    that: hs_ssh_keys | length > 0
+    fail_msg: "Aucune clé SSH : refus de désactiver les mots de passe (tu serais bloqué dehors)."
+    quiet: true
+
+- name: Dossier ~/.ssh
+  ansible.builtin.file:
+    path: "{{ hs_home }}/.ssh"
+    state: directory
+    mode: "0700"
+
+- name: Clés autorisées
+  ansible.builtin.lineinfile:
+    path: "{{ hs_home }}/.ssh/authorized_keys"
+    line: "{{ item }}"
+    create: true
+    mode: "0600"
+  loop: "{{ hs_ssh_keys }}"
+  loop_control:
+    label: "{{ item.split(' ')[0] }} …{{ item.split(' ')[1][-12:] if item.split(' ') | length > 1 else '' }}"
+
+- name: sshd lit bien sshd_config.d
+  ansible.builtin.command: grep -Eq '^Include /etc/ssh/sshd_config.d/\*' /etc/ssh/sshd_config
+  changed_when: false
+
+- name: Durcissement SSH (clé uniquement)
+  become: true
+  ansible.builtin.template:
+    src: 100-homeserver.conf.j2
+    dest: /etc/ssh/sshd_config.d/100-homeserver.conf
+    owner: root
+    group: wheel
+    mode: "0644"
+    validate: /usr/sbin/sshd -t -f %s
+
+- name: Configuration effective pour une connexion venant du tunnel (127.0.0.1)
+  become: true
+  ansible.builtin.command: "/usr/sbin/sshd -T -C addr=127.0.0.1,user={{ hs_user }},host=localhost"
+  register: sshd_eff
+  changed_when: false
+
+- name: Les mots de passe sont refusés via le tunnel
+  ansible.builtin.assert:
+    that:
+      - "'passwordauthentication no' in sshd_eff.stdout_lines"
+      - "'kbdinteractiveauthentication no' in sshd_eff.stdout_lines"
+    fail_msg: >-
+      sshd accepte encore les mots de passe pour 127.0.0.1. Vérifie qu'aucun autre fichier de
+      /etc/ssh/sshd_config.d/ (ou un bloc Match) ne les réactive.
+    quiet: true

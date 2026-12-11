@@ -1,0 +1,33 @@
+# Installe ou met à jour un LaunchDaemon et s'assure qu'il est chargé.
+# Variables : ld_label, ld_template (chemin absolu du template .plist.j2)
+- name: "{{ ld_label }} : plist"
+  become: true
+  ansible.builtin.template:
+    src: "{{ ld_template }}"
+    dest: "/Library/LaunchDaemons/{{ ld_label }}.plist"
+    owner: root
+    group: wheel
+    mode: "0644"
+  register: ld_plist
+
+- name: "{{ ld_label }} : état"
+  become: true
+  ansible.builtin.command: "launchctl print system/{{ ld_label }}"
+  register: ld_print
+  changed_when: false
+  failed_when: false
+
+- name: "{{ ld_label }} : déchargement de l'ancienne version"
+  become: true
+  ansible.builtin.command: "launchctl bootout system/{{ ld_label }}"
+  when: ld_plist.changed and ld_print.rc == 0
+  failed_when: false
+
+- name: "{{ ld_label }} : chargement"
+  become: true
+  ansible.builtin.command: "launchctl bootstrap system /Library/LaunchDaemons/{{ ld_label }}.plist"
+  when: ld_plist.changed or ld_print.rc != 0
+  register: ld_boot
+  until: ld_boot.rc == 0
+  retries: 5
+  delay: 2

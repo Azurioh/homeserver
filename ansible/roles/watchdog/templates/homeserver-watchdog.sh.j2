@@ -1,0 +1,48 @@
+#!/bin/bash
+# Géré par homeserver — toutes les 5 min (root, launchd).
+# Répare le réseau et les services, puis envoie un signal de vie à healthchecks.io.
+HC_URL="{{ hs_hc_ping_url }}"
+TS="{{ hs_tailscale }}"
+WIFI_IF="{{ hs_wifi_if }}"
+LOG=/var/log/homeserver-watchdog.log
+problems=""
+
+log() { echo "$(date '+%F %T') $*" >> "$LOG"; }
+net_ok() { /usr/bin/curl -fsS -m 5 -o /dev/null https://1.1.1.1/cdn-cgi/trace; }
+
+# 1. Réseau : si pas d'Internet, on relance le Wi-Fi
+if ! net_ok; then
+  log "réseau KO -> redémarrage Wi-Fi ($WIFI_IF)"
+  /usr/sbin/networksetup -setairportpower "$WIFI_IF" off
+  sleep 5
+  /usr/sbin/networksetup -setairportpower "$WIFI_IF" on
+  sleep 30
+  if net_ok; then
+    log "réseau rétabli"
+    problems="$problems wifi-redemarre"
+  else
+    log "réseau toujours KO"
+    exit 0   # healthchecks alertera par absence de signal
+  fi
+fi
+
+# 2. Tailscale
+if ! "$TS" status > /dev/null 2>&1; then
+  log "tailscale KO -> relance"
+  /bin/launchctl kickstart -k system/com.tailscale.tailscaled
+  problems="$problems tailscale-relance"
+fi
+
+# 3. cloudflared
+if ! /usr/bin/pgrep -x cloudflared > /dev/null; then
+  log "cloudflared KO -> relance"
+  /bin/launchctl kickstart -k system/com.cloudflare.cloudflared
+  problems="$problems cloudflared-relance"
+fi
+
+# 4. Signal de vie
+if [ -z "$problems" ]; then
+  /usr/bin/curl -fsS -m 10 --retry 3 -o /dev/null "$HC_URL"
+else
+  /usr/bin/curl -fsS -m 10 --retry 3 -o /dev/null --data-raw "$problems" "$HC_URL/fail"
+fi

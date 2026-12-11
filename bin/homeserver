@@ -1,0 +1,431 @@
+#!/usr/bin/env bash
+# homeserver — CLI d'installation et de mise à jour
+#
+#   homeserver setup            assistant complet (première installation ou reconfiguration)
+#   homeserver update           récupère la dernière version du repo et réapplique la configuration
+#   homeserver apply            réapplique la configuration sans mettre à jour le repo
+#   homeserver status           état des services
+#   homeserver doctor           vérifications (FileVault, veille, SSH…)
+#   homeserver trigger-secret   affiche le secret de la page de secours
+#
+# Options : --yes (pas de confirmation avant les changements Terraform)
+#           --reconfigure (redemande les identifiants et les réglages de la machine)
+
+set -euo pipefail
+
+SELF=$(readlink -f "${BASH_SOURCE[0]}" 2> /dev/null || python3 -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "${BASH_SOURCE[0]}")
+HS_HOME=$(cd "$(dirname "$SELF")/.." && pwd)
+export HS_HOME
+# shellcheck source=../lib/common.sh
+. "$HS_HOME/lib/common.sh"
+
+ASSUME_YES=0
+RECONFIGURE=0
+TS_AUTHKEY=""
+
+# =====================================================================
+# Prérequis
+# =====================================================================
+ensure_deps() {
+  step "Outils nécessaires"
+  [ "$(uname -s)" = "Darwin" ] || die "seul macOS est pris en charge pour l'instant."
+  [ "$(id -u)" -ne 0 ] || die "lance homeserver avec ton compte admin, sans sudo."
+  ensure_brew_env
+
+  local pkg missing=()
+  for pkg in ansible jq cloudflared tailscale; do
+    brew list --formula "$pkg" > /dev/null 2>&1 || missing+=("$pkg")
+  done
+  if [ ${#missing[@]} -gt 0 ]; then
+    info "Installation : ${missing[*]}"
+    brew install "${missing[@]}"
+  fi
+  if ! command -v terraform > /dev/null 2>&1; then
+    info "Installation : terraform"
+    brew tap hashicorp/tap > /dev/null
+    brew install hashicorp/tap/terraform
+  fi
+  ok "ansible, terraform, jq, cloudflared, tailscale"
+}
+
+# =====================================================================
+# Assistant : identifiants (une fois par compte, réutilisés ensuite)
+# =====================================================================
+wizard_credentials() {
+  load_env "$CRED_FILE"
+  if [ -n "${CF_API_TOKEN:-}" ] && [ -n "${R2_ACCESS_KEY_ID:-}" ] && [ -n "${HC_API_KEY:-}" ] && [ "$RECONFIGURE" -eq 0 ]; then
+    ok "Identifiants déjà enregistrés ($CRED_FILE)"
+    return 0
+  fi
+
+  step "Identifiants (demandés une seule fois)"
+  cat << 'EOF'
+    Prépare ces éléments (détails dans le README, section « Identifiants ») :
+
+    1. Un token API Cloudflare  (Mon profil > API Tokens > Create Token > Custom)
+         Compte : Cloudflare Tunnel · Edit, Access: Apps and Policies · Edit,
+                  Workers Scripts · Edit, Workers KV Storage · Edit
+         Zone (ton domaine) : DNS · Edit, Workers Routes · Edit, Zone · Read
+    2. Un bucket R2 pour l'état Terraform + un token R2 « Object Read & Write »
+         (R2 > Create bucket, puis R2 > Manage API tokens)
+    3. Une clé API healthchecks.io  (Projet > Settings > API Access > clé read-write)
+
+EOF
+  pause
+
+  ask_secret CF_API_TOKEN "Token API Cloudflare"
+  ask DOMAIN "Domaine géré par Cloudflare (ex. exemple.fr)" "${DOMAIN:-}"
+  DOMAIN=$(printf '%s' "$DOMAIN" | tr '[:upper:]' '[:lower:]')
+
+  info "Vérification du token et du domaine…"
+  local zone
+  zone=$(curl -fsS "https://api.cloudflare.com/client/v4/zones?name=$DOMAIN" \
+    -H "Authorization: Bearer $CF_API_TOKEN") || die "appel à l'API Cloudflare impossible (token invalide ?)."
+  CF_ZONE_ID=$(printf '%s' "$zone" | jq -r '.result[0].id // empty')
+  CF_ACCOUNT_ID=$(printf '%s' "$zone" | jq -r '.result[0].account.id // empty')
+  [ -n "$CF_ZONE_ID" ] || die "domaine $DOMAIN introuvable avec ce token (droit Zone · Read manquant ?)."
+  ok "Zone $DOMAIN trouvée"
+
+  ask ACCESS_EMAIL "Email autorisé par Cloudflare Access (code OTP)" "${ACCESS_EMAIL:-}"
+  [ -n "$ACCESS_EMAIL" ] || die "email obligatoire."
+
+  ask R2_BUCKET "Nom du bucket R2" "${R2_BUCKET:-homeserver-tfstate}"
+  ask_secret R2_ACCESS_KEY_ID "R2 Access Key ID"
+  ask_secret R2_SECRET_ACCESS_KEY "R2 Secret Access Key"
+
+  ask_secret HC_API_KEY "Clé API healthchecks.io (read-write)"
+  curl -fsS https://healthchecks.io/api/v3/checks/ -H "X-Api-Key: $HC_API_KEY" > /dev/null \
+    || die "clé healthchecks.io refusée."
+  ok "Clé healthchecks.io valide"
+
+  save_env "$CRED_FILE" CF_API_TOKEN CF_ACCOUNT_ID CF_ZONE_ID DOMAIN ACCESS_EMAIL \
+    R2_BUCKET R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY HC_API_KEY
+  ok "Enregistré dans $CRED_FILE (lisible par toi seul)"
+}
+
+# =====================================================================
+# Assistant : réglages de cette machine
+# =====================================================================
+wizard_host() {
+  load_env "$HOST_FILE"
+  if [ -n "${HOST_NAME:-}" ] && [ -f "$HS_CONF_DIR/authorized_keys" ] && [ "$RECONFIGURE" -eq 0 ]; then
+    ok "Machine déjà configurée : $HOST_NAME (ssh : ${SSH_SUBDOMAIN}.${DOMAIN})"
+    return 0
+  fi
+
+  step "Cette machine"
+  local def_name
+  def_name=$(slugify "$(scutil --get LocalHostName 2> /dev/null || hostname -s)")
+  ask HOST_NAME "Nom de la machine (Tailscale, tunnel, sonde)" "${HOST_NAME:-$def_name}"
+  HOST_NAME=$(slugify "$HOST_NAME")
+  [ -n "$HOST_NAME" ] || die "nom invalide."
+
+  ask SSH_SUBDOMAIN "Sous-domaine SSH via Cloudflare" "${SSH_SUBDOMAIN:-ssh-$HOST_NAME}"
+  SSH_SUBDOMAIN=$(slugify "$SSH_SUBDOMAIN")
+
+  SET_HOSTNAME=false
+  confirm "Renommer aussi le Mac en « $HOST_NAME » (nom réseau) ?" n && SET_HOSTNAME=true
+
+  step "Clés SSH autorisées"
+  info "Seules ces clés pourront ouvrir une session (les mots de passe seront refusés)."
+  local keys_file="$HS_CONF_DIR/authorized_keys" src gh_user
+  mkdir -p "$HS_CONF_DIR" && chmod 700 "$HS_CONF_DIR"
+  ask src "Source : [g]ithub (clés publiques de ton compte) ou [c]oller" "${GITHUB_KEYS_USER:+g}"
+  case "$src" in
+    g*|G*)
+      ask gh_user "Pseudo GitHub" "${GITHUB_KEYS_USER:-}"
+      curl -fsS "https://github.com/$gh_user.keys" > "$keys_file.tmp" || die "clés GitHub introuvables."
+      GITHUB_KEYS_USER=$gh_user
+      ;;
+    *)
+      info "Colle tes clés publiques (une par ligne), puis une ligne vide :"
+      : > "$keys_file.tmp"
+      local line
+      while IFS= read -r line < /dev/tty && [ -n "$line" ]; do printf '%s\n' "$line" >> "$keys_file.tmp"; done
+      GITHUB_KEYS_USER=""
+      ;;
+  esac
+  grep -Eq '^(ssh-|ecdsa-|sk-)' "$keys_file.tmp" || { rm -f "$keys_file.tmp"; die "aucune clé SSH valide."; }
+  mv "$keys_file.tmp" "$keys_file" && chmod 600 "$keys_file"
+  ok "$(grep -Ec '^(ssh-|ecdsa-|sk-)' "$keys_file") clé(s) enregistrée(s)"
+
+  save_env "$HOST_FILE" HOST_NAME SSH_SUBDOMAIN SET_HOSTNAME GITHUB_KEYS_USER
+}
+
+# =====================================================================
+# Vérifications guidées avant d'appliquer
+# =====================================================================
+preflight() {
+  step "Vérifications"
+
+  # Session à distance (SSH) : ne peut pas être activée en ligne de commande sans accès complet au disque.
+  until nc -z -G 2 127.0.0.1 22 > /dev/null 2>&1; do
+    warn "La Session à distance (SSH) est désactivée."
+    info "Réglages > Général > Partage > active « Session à distance »."
+    open "x-apple.systempreferences:com.apple.Sharing-Settings.extension" 2> /dev/null || true
+    pause
+  done
+  ok "Session à distance (SSH) active"
+
+  if fdesetup status 2> /dev/null | grep -q "FileVault is On"; then
+    ok "FileVault activé"
+  else
+    warn "FileVault est désactivé : le disque n'est pas chiffré."
+    if confirm "Activer FileVault maintenant ? (note bien la clé de secours affichée)" o; then
+      sudo fdesetup enable < /dev/tty
+    fi
+  fi
+
+  if [ "$(tailscale status --json 2> /dev/null | jq -r '.BackendState // empty')" = "Running" ]; then
+    ok "Tailscale déjà connecté"
+  else
+    warn "Tailscale n'est pas encore connecté."
+    info "Crée une clé : console Tailscale > Settings > Keys > Generate auth key (usage unique)."
+    ask_secret TS_AUTHKEY "Auth key Tailscale"
+  fi
+}
+
+# =====================================================================
+# Terraform (état dans R2)
+# =====================================================================
+tf_env() {
+  export CLOUDFLARE_API_TOKEN="$CF_API_TOKEN"
+  export AWS_ACCESS_KEY_ID="$R2_ACCESS_KEY_ID" AWS_SECRET_ACCESS_KEY="$R2_SECRET_ACCESS_KEY"
+  export TF_IN_AUTOMATION=1
+  export TF_VAR_account_id="$CF_ACCOUNT_ID" TF_VAR_zone_id="$CF_ZONE_ID" TF_VAR_domain="$DOMAIN"
+}
+
+# tf_run <shared|host> <clé d'état> <arguments terraform…>
+tf_run() {
+  local dir=$1 key=$2; shift 2
+  local data="$HS_CACHE_DIR/tf-$dir"
+  mkdir -p "$data" && chmod 700 "$HS_CACHE_DIR" "$data"
+  (
+    umask 077
+    cat > "$data/backend.hcl" << EOF
+bucket    = "$R2_BUCKET"
+key       = "$key"
+endpoints = { s3 = "https://$CF_ACCOUNT_ID.r2.cloudflarestorage.com" }
+EOF
+    export TF_DATA_DIR="$data"
+    cd "$HS_HOME/terraform/$dir"
+    terraform init -input=false -reconfigure -backend-config="$data/backend.hcl" > "$data/init.log" 2>&1 \
+      || { cat "$data/init.log" >&2; exit 1; }
+    terraform "$@"
+  )
+}
+
+# tf_apply <shared|host> <clé d'état> <libellé>
+tf_apply() {
+  local dir=$1 key=$2 label=$3 rc=0
+  local plan="$HS_CACHE_DIR/tf-$dir/plan.tfplan"
+  tf_run "$dir" "$key" plan -input=false -lock-timeout=60s -detailed-exitcode -out="$plan" || rc=$?
+  case $rc in
+    0) ok "$label : rien à changer" ;;
+    2)
+      if [ "$ASSUME_YES" -ne 1 ] && ! confirm "Appliquer ces changements ($label) ?" o; then
+        rm -f "$plan"; die "annulé."
+      fi
+      tf_run "$dir" "$key" apply -input=false -lock-timeout=60s "$plan"
+      ok "$label : appliqué"
+      ;;
+    *) rm -f "$plan"; die "terraform plan a échoué ($label)." ;;
+  esac
+  rm -f "$plan"
+}
+
+tf_output() { tf_run "$1" "$2" output -raw "$3"; }
+
+# =====================================================================
+# Application complète
+# =====================================================================
+run_all() {
+  load_env "$CRED_FILE"
+  load_env "$HOST_FILE"
+  [ -n "${CF_API_TOKEN:-}" ] || die "identifiants absents : lance « homeserver setup »."
+  [ -n "${HOST_NAME:-}" ] || die "machine non configurée : lance « homeserver setup »."
+  tf_env
+
+  step "Cloudflare : ressources communes (Worker de secours, policies Access)"
+  export TF_VAR_access_email="$ACCESS_EMAIL"
+  tf_apply shared "shared.tfstate" "ressources communes"
+  local kv_id policy_id trigger_url
+  kv_id=$(tf_output shared shared.tfstate kv_namespace_id)
+  policy_id=$(tf_output shared shared.tfstate owner_policy_id)
+  trigger_url=$(tf_output shared shared.tfstate trigger_url)
+
+  step "Cloudflare : tunnel et accès SSH de $HOST_NAME"
+  export TF_VAR_host_name="$HOST_NAME" TF_VAR_ssh_subdomain="$SSH_SUBDOMAIN"
+  export TF_VAR_kv_namespace_id="$kv_id" TF_VAR_owner_policy_id="$policy_id"
+  local host_key="hosts/$HOST_NAME.tfstate"
+  tf_apply host "$host_key" "machine $HOST_NAME"
+  local tunnel_token poll_token
+  tunnel_token=$(tf_output host "$host_key" tunnel_token)
+  poll_token=$(tf_output host "$host_key" poll_token)
+
+  step "healthchecks.io : sonde de $HOST_NAME"
+  local hc_url
+  hc_url=$(curl -fsS -X POST https://healthchecks.io/api/v3/checks/ \
+    -H "X-Api-Key: $HC_API_KEY" -H "Content-Type: application/json" \
+    -d "$(jq -n --arg n "$HOST_NAME" '{name:$n, tags:"homeserver", timeout:300, grace:600, unique:["name"], channels:"*"}')" \
+    | jq -r '.ping_url // empty')
+  [ -n "$hc_url" ] || die "création de la sonde healthchecks impossible."
+  ok "Sonde prête"
+
+  step "Configuration du Mac (Ansible)"
+  info "Le mot de passe demandé (BECOME password) est celui de ta session."
+  local vars="$HS_CACHE_DIR/ansible-vars.json"
+  ( umask 077
+    jq -n \
+      --arg host "$HOST_NAME" \
+      --argjson set_hostname "${SET_HOSTNAME:-false}" \
+      --rawfile keys "$HS_CONF_DIR/authorized_keys" \
+      --arg tunnel_token "$tunnel_token" \
+      --arg poll_token "$poll_token" \
+      --arg trigger_url "$trigger_url" \
+      --arg hc_url "$hc_url" \
+      --arg ts_authkey "$TS_AUTHKEY" \
+      '{hs_host_name:$host, hs_set_hostname:$set_hostname,
+        hs_ssh_keys: ($keys | split("\n") | map(select(test("^(ssh-|ecdsa-|sk-)")))),
+        hs_tunnel_token:$tunnel_token, hs_poll_token:$poll_token,
+        hs_trigger_url:$trigger_url, hs_hc_ping_url:$hc_url, hs_ts_authkey:$ts_authkey}' > "$vars"
+  )
+  local rc=0
+  ANSIBLE_CONFIG="$HS_HOME/ansible/ansible.cfg" ansible-playbook \
+    -i "$HS_HOME/ansible/inventory.yml" "$HS_HOME/ansible/site.yml" \
+    -e "@$vars" --ask-become-pass || rc=$?
+  rm -f "$vars"
+  [ $rc -eq 0 ] || die "Ansible a échoué (voir ci-dessus). Tu peux relancer « homeserver apply »."
+
+  summary "$trigger_url"
+}
+
+summary() {
+  step "Terminé 🎉"
+  local ts_name
+  ts_name=$(tailscale status --json 2> /dev/null | jq -r '.Self.DNSName // empty' | sed 's/\.$//')
+  cat << EOF
+
+    Accès SSH
+      Tailscale   : ssh $(id -un)@${ts_name:-$HOST_NAME}
+      Cloudflare  : ssh $(id -un)@${SSH_SUBDOMAIN}.${DOMAIN}
+                    (sur ton poste : bloc ProxyCommand cloudflared dans ~/.ssh/config, voir README)
+
+    Secours
+      Page        : $1   (secret : « homeserver trigger-secret »)
+      Sonde       : healthchecks.io, check « $HOST_NAME »
+
+    À faire une fois
+      • Console Tailscale : désactive l'expiration de la clé de « $HOST_NAME ».
+      • Teste un redémarrage avec déverrouillage FileVault en SSH depuis ton réseau local.
+
+    Plus tard : « homeserver update » pour appliquer les nouvelles versions du repo.
+EOF
+}
+
+# =====================================================================
+# Commandes
+# =====================================================================
+cmd_setup() {
+  printf '\n%shomeserver%s — transforme ce Mac en serveur accessible à distance\n' "$C_BLUE" "$C_RESET"
+  ensure_deps
+  wizard_credentials
+  wizard_host
+  preflight
+  run_all
+}
+
+cmd_update() {
+  step "Mise à jour du repo"
+  git -C "$HS_HOME" pull --ff-only
+  ensure_deps
+  load_env "$CRED_FILE"; load_env "$HOST_FILE"
+  if [ "$(tailscale status --json 2> /dev/null | jq -r '.BackendState // empty')" != "Running" ]; then
+    preflight
+  fi
+  run_all
+}
+
+cmd_apply() {
+  ensure_deps
+  run_all
+}
+
+svc_state() {
+  local label=$1 out pid
+  if out=$(sudo launchctl print "system/$label" 2> /dev/null); then
+    pid=$(printf '%s' "$out" | awk '/^\tpid =/{print $3; exit}')
+    if [ -n "$pid" ]; then ok "$label (pid $pid)"; else
+      local code; code=$(printf '%s' "$out" | awk -F'= ' '/last exit code/{print $2; exit}')
+      ok "$label (planifié, dernier code ${code:-?})"
+    fi
+  else
+    fail "$label : non chargé"
+  fi
+}
+
+cmd_status() {
+  ensure_brew_env
+  step "Services"
+  svc_state com.tailscale.tailscaled
+  svc_state com.cloudflare.cloudflared
+  svc_state com.homeserver.watchdog
+  svc_state com.homeserver.trigger
+  svc_state com.homeserver.pmset
+  step "Tailscale"
+  tailscale status 2> /dev/null | head -3 | sed 's/^/    /' || fail "tailscale ne répond pas"
+  step "Logs récents"
+  sudo tail -n 3 /var/log/homeserver-watchdog.log 2> /dev/null | sed 's/^/    watchdog: /' || info "watchdog : aucun incident"
+  sudo tail -n 3 /var/log/homeserver-trigger.log 2> /dev/null | sed 's/^/    trigger:  /' || info "trigger : aucune action"
+}
+
+cmd_doctor() {
+  ensure_brew_env
+  step "Diagnostic"
+  local bad=0
+  check() { if eval "$2" > /dev/null 2>&1; then ok "$1"; else fail "$1"; bad=1; fi; }
+  check "FileVault activé" "fdesetup status | grep -q 'FileVault is On'"
+  check "Veille désactivée (SleepDisabled 1)" "pmset -g | grep -Eq 'SleepDisabled[[:space:]]+1'"
+  check "SSH accessible en local" "nc -z -G 2 127.0.0.1 22"
+  check "Mots de passe SSH refusés" "sudo sshd -T -C addr=127.0.0.1,user=$(id -un),host=localhost | grep -qx 'passwordauthentication no'"
+  check "Tailscale connecté" "[ \"\$(tailscale status --json | jq -r .BackendState)\" = Running ]"
+  check "cloudflared tourne" "pgrep -x cloudflared"
+  check "Démon Tailscale à jour" "[ \"\$(/usr/local/bin/tailscaled --version | head -1)\" = \"\$($(brew_prefix)/bin/tailscaled --version | head -1)\" ]"
+  check "Accès Internet" "curl -fsS -m 5 -o /dev/null https://1.1.1.1/cdn-cgi/trace"
+  [ $bad -eq 0 ] && printf '\n    Tout est bon.\n' || printf '\n    Lance « homeserver apply » pour corriger ce qui peut l'\''être automatiquement.\n'
+}
+
+cmd_trigger_secret() {
+  ensure_brew_env
+  load_env "$CRED_FILE"
+  [ -n "${CF_API_TOKEN:-}" ] || die "identifiants absents : lance « homeserver setup »."
+  tf_env
+  tf_output shared shared.tfstate trigger_secret
+  printf '\n'
+}
+
+usage() { sed -n '2,13p' "$SELF" | sed 's/^# \{0,1\}//'; }
+
+main() {
+  local cmd=${1:-help}; shift || true
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
+      --yes|-y) ASSUME_YES=1 ;;
+      --reconfigure) RECONFIGURE=1 ;;
+      *) die "option inconnue : $arg" ;;
+    esac
+  done
+  case "$cmd" in
+    setup) cmd_setup ;;
+    update) cmd_update ;;
+    apply) cmd_apply ;;
+    status) cmd_status ;;
+    doctor) cmd_doctor ;;
+    trigger-secret) cmd_trigger_secret ;;
+    help|-h|--help) usage ;;
+    *) usage; exit 1 ;;
+  esac
+}
+
+main "$@"

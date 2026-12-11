@@ -1,0 +1,66 @@
+- name: Tailscale (Homebrew)
+  community.general.homebrew:
+    name: tailscale
+    state: present
+
+- name: Ancien raccourci laissé par l'appli Tailscale
+  ansible.builtin.command: grep -q Tailscale.app /usr/local/bin/tailscale
+  register: ts_shim
+  changed_when: false
+  failed_when: false
+
+- name: Supprimer ce raccourci (il pointe vers une appli absente)
+  become: true
+  ansible.builtin.file:
+    path: /usr/local/bin/tailscale
+    state: absent
+  when: ts_shim.rc == 0
+
+- name: Version Homebrew de tailscaled
+  ansible.builtin.command: "{{ hs_brew }}/bin/tailscaled --version"
+  register: ts_brew_ver
+  changed_when: false
+
+- name: Version du démon installé
+  ansible.builtin.command: /usr/local/bin/tailscaled --version
+  register: ts_sys_ver
+  changed_when: false
+  failed_when: false
+
+- name: Plist du démon
+  ansible.builtin.stat:
+    path: /Library/LaunchDaemons/com.tailscale.tailscaled.plist
+  register: ts_plist
+
+- name: Installer / mettre à jour le démon système (démarre au boot, sans session ouverte)
+  become: true
+  ansible.builtin.command: "{{ hs_brew }}/bin/tailscaled install-system-daemon"
+  when: >-
+    not ts_plist.stat.exists
+    or ts_sys_ver.rc != 0
+    or (ts_sys_ver.stdout_lines | first | default('')) != (ts_brew_ver.stdout_lines | first)
+
+- name: Attendre que le démon réponde
+  ansible.builtin.command: "{{ hs_tailscale }} status --json"
+  register: ts_status
+  changed_when: false
+  failed_when: false
+  until: ts_status.rc == 0 or 'BackendState' in ts_status.stdout
+  retries: 15
+  delay: 2
+
+- name: État Tailscale
+  ansible.builtin.set_fact:
+    ts_backend: "{{ (ts_status.stdout | from_json).BackendState | default('') }}"
+
+- name: Connexion au tailnet
+  become: true
+  ansible.builtin.command: >-
+    {{ hs_tailscale }} up --auth-key={{ hs_ts_authkey }} --hostname={{ hs_host_name }}
+  no_log: true
+  when: ts_backend != "Running" and (hs_ts_authkey | default('')) | length > 0
+
+- name: Tailscale non connecté
+  ansible.builtin.debug:
+    msg: "Tailscale n'est pas connecté : relance « homeserver setup » avec une auth key."
+  when: ts_backend != "Running" and (hs_ts_authkey | default('')) | length == 0

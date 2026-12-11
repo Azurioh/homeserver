@@ -1,0 +1,16 @@
+- name: Script du trigger de secours
+  become: true
+  ansible.builtin.template:
+    src: homeserver-trigger.sh.j2
+    dest: "{{ hs_sbin }}/homeserver-trigger.sh"
+    owner: root
+    group: wheel
+    mode: "0700"
+    validate: /bin/bash -n %s
+  no_log: true
+
+- name: Service du trigger (toutes les 2 min)
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/launchd.yml"
+  vars:
+    ld_label: com.homeserver.trigger
+    ld_template: "{{ role_path }}/templates/com.homeserver.trigger.plist.j2"

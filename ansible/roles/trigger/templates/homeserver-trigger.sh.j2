@@ -1,0 +1,51 @@
+#!/bin/bash
+# Géré par homeserver — toutes les 2 min (root, launchd).
+# Interroge la page de secours et exécute une action de la liste fermée, une seule fois par déclenchement.
+URL="{{ hs_trigger_url }}"
+HOST="{{ hs_host_name }}"
+TOKEN="{{ hs_poll_token }}"
+TS="{{ hs_tailscale }}"
+STATE=/var/db/homeserver-trigger.last
+LASTRUN=/var/db/homeserver-trigger.time
+COOLDOWN=600
+LOG=/var/log/homeserver-trigger.log
+
+log() { echo "$(date '+%F %T') $*" >> "$LOG"; }
+api() { /usr/bin/curl -fsS -m 10 -H "Authorization: Bearer $TOKEN" -H "X-Host: $HOST" "$@"; }
+ack() { api -X POST --data-raw "$1" "$URL/ack" > /dev/null; }
+
+resp=$(api "$URL/poll") || exit 0
+[ -z "$resp" ] && exit 0
+id=${resp%% *}
+action=${resp#* }
+
+# id : uniquement minuscules et chiffres
+case "$id" in ""|*[!a-z0-9]*) log "id invalide"; exit 0 ;; esac
+# déjà traité ?
+[ "$id" = "$(cat "$STATE" 2>/dev/null)" ] && exit 0
+echo "$id" > "$STATE"
+
+# pause minimale entre deux actions
+now=$(date +%s)
+last=$(cat "$LASTRUN" 2>/dev/null || echo 0)
+if [ $((now - last)) -lt $COOLDOWN ]; then
+  log "trigger $id ignoré (cooldown)"
+  ack "$id ignoré : cooldown de 10 min"
+  exit 0
+fi
+echo "$now" > "$LASTRUN"
+log "trigger $id : $action"
+
+case "$action" in
+  restart-tailscale)   /bin/launchctl kickstart -k system/com.tailscale.tailscaled ;;
+  restart-cloudflared) /bin/launchctl kickstart -k system/com.cloudflare.cloudflared ;;
+  restart-all)         /bin/launchctl kickstart -k system/com.tailscale.tailscaled
+                       /bin/launchctl kickstart -k system/com.cloudflare.cloudflared ;;
+  reboot)              ack "$id reboot dans 1 min"; /sbin/shutdown -r +1; exit 0 ;;
+  *)                   ack "$id action inconnue : $action"; exit 0 ;;
+esac
+
+sleep 20
+ts=$("$TS" status > /dev/null 2>&1 && echo OK || echo KO)
+cf=$(/usr/bin/pgrep -x cloudflared > /dev/null && echo OK || echo KO)
+ack "$id $action fait — tailscale:$ts cloudflared:$cf"

@@ -1,0 +1,41 @@
+# Configuration d'une machine homeserver (exécutée en local par `homeserver setup|update|apply`).
+# Variables fournies par la CLI (-e @fichier) :
+#   hs_host_name, hs_set_hostname, hs_ssh_keys, hs_tunnel_token, hs_poll_token,
+#   hs_trigger_url, hs_hc_ping_url, hs_ts_authkey
+- name: homeserver
+  hosts: localhost
+  gather_facts: true
+
+  vars:
+    hs_user: "{{ ansible_user_id }}"
+    hs_home: "{{ ansible_env.HOME }}"
+    hs_sbin: /usr/local/sbin
+    # Anciens services créés lors de l'installation manuelle : supprimés s'ils existent.
+    hs_legacy_labels:
+      - fr.alancunin.watchdog
+      - fr.alancunin.trigger
+
+  pre_tasks:
+    - name: Système pris en charge
+      ansible.builtin.assert:
+        that: ansible_system == "Darwin"
+        fail_msg: "Seul macOS est pris en charge pour l'instant (Linux arrive)."
+        quiet: true
+
+    - name: Préfixe Homebrew
+      ansible.builtin.command: brew --prefix
+      register: brew_prefix
+      changed_when: false
+
+    - name: Chemins des outils
+      ansible.builtin.set_fact:
+        hs_brew: "{{ brew_prefix.stdout | trim }}"
+        hs_tailscale: "{{ brew_prefix.stdout | trim }}/bin/tailscale"
+
+  roles:
+    - base
+    - ssh
+    - tailscale
+    - cloudflared
+    - watchdog
+    - trigger
