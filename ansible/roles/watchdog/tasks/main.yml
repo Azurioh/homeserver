@@ -1,0 +1,35 @@
+- name: Interface Wi-Fi
+  ansible.builtin.shell: >-
+    networksetup -listallhardwareports | awk '/Hardware Port: Wi-Fi/{getline; print $2; exit}'
+  register: hw_wifi
+  changed_when: false
+  check_mode: false
+
+- name: Retenir l'interface Wi-Fi
+  ansible.builtin.set_fact:
+    hs_wifi_if: "{{ hw_wifi.stdout | trim | default('en0', true) }}"
+
+- name: Dossier des scripts
+  become: true
+  ansible.builtin.file:
+    path: "{{ hs_sbin }}"
+    state: directory
+    owner: root
+    group: wheel
+    mode: "0755"
+
+- name: Script du watchdog
+  become: true
+  ansible.builtin.template:
+    src: homeserver-watchdog.sh.j2
+    dest: "{{ hs_sbin }}/homeserver-watchdog.sh"
+    owner: root
+    group: wheel
+    mode: "0700"
+    validate: /bin/bash -n %s
+
+- name: Service du watchdog (toutes les 5 min)
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/launchd.yml"
+  vars:
+    ld_label: com.homeserver.watchdog
+    ld_template: "{{ role_path }}/templates/com.homeserver.watchdog.plist.j2"

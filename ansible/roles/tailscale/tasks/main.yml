@@ -1,0 +1,80 @@
+- name: Tailscale (Homebrew)
+  community.general.homebrew:
+    name: tailscale
+    state: present
+
+- name: Ancien raccourci laissé par l'appli Tailscale
+  ansible.builtin.command: grep -q Tailscale.app /usr/local/bin/tailscale
+  register: ts_shim
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Supprimer ce raccourci (il pointe vers une appli absente)
+  become: true
+  ansible.builtin.file:
+    path: /usr/local/bin/tailscale
+    state: absent
+  when: ts_shim.rc == 0
+
+- name: Version Homebrew de tailscaled
+  ansible.builtin.command: "{{ hs_brew }}/bin/tailscaled --version"
+  register: ts_brew_ver
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Version du démon installé
+  ansible.builtin.command: /usr/local/bin/tailscaled --version
+  register: ts_sys_ver
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Plist du démon
+  ansible.builtin.stat:
+    path: /Library/LaunchDaemons/com.tailscale.tailscaled.plist
+  register: ts_plist
+
+- name: Démon à (ré)installer ?
+  ansible.builtin.set_fact:
+    ts_daemon_before: "{{ (ts_sys_ver.stdout_lines | first) if ts_sys_ver.rc == 0 and ts_plist.stat.exists else 'absent' }}"
+    ts_daemon_after: "{{ ts_brew_ver.stdout_lines | first | default('version Homebrew') }}"
+
+- name: Démon Tailscale (prévu)
+  ansible.builtin.debug:
+    msg: "→ démon système tailscaled : {{ ts_daemon_before }} → {{ ts_daemon_after }}"
+  changed_when: true
+  when: ansible_check_mode and ts_daemon_before != ts_daemon_after
+
+- name: Installer / mettre à jour le démon système (démarre au boot, sans session ouverte)
+  become: true
+  ansible.builtin.command: "{{ hs_brew }}/bin/tailscaled install-system-daemon"
+  when: not ansible_check_mode and ts_daemon_before != ts_daemon_after
+
+- name: Attendre que le démon réponde
+  ansible.builtin.command: "{{ hs_tailscale }} status --json"
+  register: ts_status
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  until: ts_status.rc == 0 or 'BackendState' in ts_status.stdout
+  retries: "{{ 1 if ansible_check_mode else 15 }}"
+  delay: 2
+
+- name: État Tailscale
+  ansible.builtin.set_fact:
+    ts_backend: "{{ (ts_status.stdout | from_json).BackendState | default('') if 'BackendState' in ts_status.stdout else '' }}"
+
+- name: Connexion au tailnet (prévu)
+  ansible.builtin.debug:
+    msg: "→ connexion au tailnet sous le nom « {{ hs_host_name }} »"
+  changed_when: true
+  when: ansible_check_mode and ts_backend != "Running" and (hs_ts_authkey | default('')) | length > 0
+
+- name: Connexion au tailnet
+  become: true
+  ansible.builtin.command: >-
+    {{ hs_tailscale }} up --auth-key={{ hs_ts_authkey }} --hostname={{ hs_host_name }}
+  no_log: true
+  when: not ansible_check_mode and ts_backend != "Running" and (hs_ts_authkey | default('')) | length > 0
