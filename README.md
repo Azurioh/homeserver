@@ -3,8 +3,10 @@
 Transforme un Mac (Linux bientôt) en serveur accessible et récupérable à distance, en une commande :
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Azurioh/homeserver/main/install.sh | bash
+curl -fsSL https://homeserver.alancunin.fr | bash
 ```
+
+<sub>`homeserver.alancunin.fr` redirige vers `https://raw.githubusercontent.com/Azurioh/homeserver/main/install.sh` (règle de redirection Cloudflare, voir plus bas). Le `-L` de `-fsSL` est nécessaire pour suivre la redirection.</sub>
 
 Ce que la machine obtient :
 
@@ -146,8 +148,17 @@ Ce qui n'est pas repris reste en place et inutilisé, par exemple d'anciennes po
 
 ---
 
+## URL d'installation
+
+`homeserver.alancunin.fr` est une simple redirection Cloudflare, configurée une fois à la main :
+1. DNS : `AAAA homeserver → 100::`, **Proxied**
+2. Rules > Redirect Rule : *Hostname equals* `homeserver.alancunin.fr` → **302** vers
+   `https://raw.githubusercontent.com/Azurioh/homeserver/main/install.sh` (sans conserver la query string)
+
+---
+
 ## Feuille de route
 
 - [x] macOS
 - [ ] Linux (Debian/Ubuntu) : systemd, `nmcli`, déverrouillage LUKS via dropbear-initramfs
-- [ ] URL courte d'installation (`setup.<domaine>`)
+- [x] URL courte d'installation (`homeserver.alancunin.fr`)
