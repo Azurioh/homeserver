@@ -8,8 +8,8 @@
 #   homeserver doctor           vérifications (FileVault, veille, SSH…)
 #   homeserver trigger-secret   affiche le secret de la page de secours
 #
-# Options : --yes (pas de confirmation avant les changements Terraform)
-#           --reconfigure (redemande les identifiants et les réglages de la machine)
+# Chaque étape montre d'abord ce qui va changer (avant → après) et demande confirmation.
+# Options : --yes (pas de confirmation)   --reconfigure (redemande identifiants et réglages)
 
 set -euo pipefail
 
@@ -22,6 +22,34 @@ export HS_HOME
 ASSUME_YES=0
 RECONFIGURE=0
 TS_AUTHKEY=""
+R2_BUCKET="${R2_BUCKET:-homeserver-tfstate}"
+TRIGGER_KV_TITLE="homeserver-trigger"
+TRIGGER_SCRIPT="homeserver-trigger"
+TAB=$'\t'
+
+# Fichiers temporaires sensibles : supprimés quoi qu'il arrive.
+CLEANUP_FILES=()
+cleanup() { if [ ${#CLEANUP_FILES[@]} -gt 0 ]; then rm -f "${CLEANUP_FILES[@]}"; fi; }
+trap cleanup EXIT
+
+# =====================================================================
+# Affichage des plans
+# =====================================================================
+plan_line() {
+  local kind=$1; shift
+  case "$kind" in
+    create)  printf '    %s+ créé%s       %s\n' "$C_GREEN" "$C_RESET" "$*" ;;
+    update)  printf '    %s~ modifié%s    %s\n' "$C_YELLOW" "$C_RESET" "$*" ;;
+    replace) printf '    %s± remplacé%s   %s\n' "$C_RED" "$C_RESET" "$*" ;;
+    delete)  printf '    %s- supprimé%s   %s\n' "$C_RED" "$C_RESET" "$*" ;;
+    import)  printf '    %s⇢ repris%s     %s\n' "$C_BLUE" "$C_RESET" "$*" ;;
+  esac
+}
+
+confirm_or_die() {
+  [ "$ASSUME_YES" -eq 1 ] && return 0
+  confirm "$1" o || die "annulé, rien n'a été modifié à cette étape."
+}
 
 # =====================================================================
 # Prérequis
@@ -49,11 +77,23 @@ ensure_deps() {
 }
 
 # =====================================================================
+# API Cloudflare
+# =====================================================================
+cf_api() {
+  curl -fsS "https://api.cloudflare.com/client/v4$1" -H "Authorization: Bearer $CF_API_TOKEN"
+}
+
+# cf_read <chemin> <description> : comme cf_api, mais s'arrête avec un message clair en cas de refus.
+cf_read() {
+  cf_api "$1" || die "lecture impossible : $2 (permission manquante sur le token ?)."
+}
+
+# =====================================================================
 # Assistant : identifiants (une fois par compte, réutilisés ensuite)
 # =====================================================================
 wizard_credentials() {
   load_env "$CRED_FILE"
-  if [ -n "${CF_API_TOKEN:-}" ] && [ -n "${R2_ACCESS_KEY_ID:-}" ] && [ -n "${HC_API_KEY:-}" ] && [ "$RECONFIGURE" -eq 0 ]; then
+  if [ -n "${CF_API_TOKEN:-}" ] && [ -n "${HC_API_KEY:-}" ] && [ "$RECONFIGURE" -eq 0 ]; then
     ok "Identifiants déjà enregistrés ($CRED_FILE)"
     return 0
   fi
@@ -64,11 +104,12 @@ wizard_credentials() {
 
     1. Un token API Cloudflare  (Mon profil > API Tokens > Create Token > Custom)
          Compte : Cloudflare Tunnel · Edit, Access: Apps and Policies · Edit,
-                  Workers Scripts · Edit, Workers KV Storage · Edit
+                  Workers Scripts · Edit, Workers KV Storage · Edit,
+                  Workers R2 Storage · Edit, Account Settings · Read
          Zone (ton domaine) : DNS · Edit, Workers Routes · Edit, Zone · Read
-    2. Un bucket R2 pour l'état Terraform + un token R2 « Object Read & Write »
-         (R2 > Create bucket, puis R2 > Manage API tokens)
-    3. Une clé API healthchecks.io  (Projet > Settings > API Access > clé read-write)
+       R2 doit être activé sur le compte (onglet R2 du dashboard, une fois).
+       Le bucket de l'état Terraform est créé automatiquement.
+    2. Une clé API healthchecks.io  (Projet > Settings > API Access > clé read-write)
 
 EOF
   pause
@@ -79,8 +120,7 @@ EOF
 
   info "Vérification du token et du domaine…"
   local zone
-  zone=$(curl -fsS "https://api.cloudflare.com/client/v4/zones?name=$DOMAIN" \
-    -H "Authorization: Bearer $CF_API_TOKEN") || die "appel à l'API Cloudflare impossible (token invalide ?)."
+  zone=$(cf_api "/zones?name=$DOMAIN") || die "appel à l'API Cloudflare impossible (token invalide ?)."
   CF_ZONE_ID=$(printf '%s' "$zone" | jq -r '.result[0].id // empty')
   CF_ACCOUNT_ID=$(printf '%s' "$zone" | jq -r '.result[0].account.id // empty')
   [ -n "$CF_ZONE_ID" ] || die "domaine $DOMAIN introuvable avec ce token (droit Zone · Read manquant ?)."
@@ -89,17 +129,12 @@ EOF
   ask ACCESS_EMAIL "Email autorisé par Cloudflare Access (code OTP)" "${ACCESS_EMAIL:-}"
   [ -n "$ACCESS_EMAIL" ] || die "email obligatoire."
 
-  ask R2_BUCKET "Nom du bucket R2" "${R2_BUCKET:-homeserver-tfstate}"
-  ask_secret R2_ACCESS_KEY_ID "R2 Access Key ID"
-  ask_secret R2_SECRET_ACCESS_KEY "R2 Secret Access Key"
-
   ask_secret HC_API_KEY "Clé API healthchecks.io (read-write)"
   curl -fsS https://healthchecks.io/api/v3/checks/ -H "X-Api-Key: $HC_API_KEY" > /dev/null \
     || die "clé healthchecks.io refusée."
   ok "Clé healthchecks.io valide"
 
-  save_env "$CRED_FILE" CF_API_TOKEN CF_ACCOUNT_ID CF_ZONE_ID DOMAIN ACCESS_EMAIL \
-    R2_BUCKET R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY HC_API_KEY
+  save_env "$CRED_FILE" CF_API_TOKEN CF_ACCOUNT_ID CF_ZONE_ID DOMAIN ACCESS_EMAIL HC_API_KEY
   ok "Enregistré dans $CRED_FILE (lisible par toi seul)"
 }
 
@@ -186,9 +221,45 @@ preflight() {
 }
 
 # =====================================================================
+# R2 : clés dérivées du token Cloudflare, bucket créé si besoin
+# =====================================================================
+r2_prepare() {
+  local v id=""
+  # Clé d'accès S3 de R2 = ID du token API ; clé secrète = SHA-256 de sa valeur.
+  if v=$(cf_api /user/tokens/verify 2> /dev/null); then id=$(printf '%s' "$v" | jq -r '.result.id // empty'); fi
+  if [ -z "$id" ] && v=$(cf_api "/accounts/$CF_ACCOUNT_ID/tokens/verify" 2> /dev/null); then
+    id=$(printf '%s' "$v" | jq -r '.result.id // empty')
+  fi
+  [ -n "$id" ] || die "impossible d'identifier le token Cloudflare (vérification refusée)."
+  R2_ACCESS_KEY_ID=$id
+  R2_SECRET_ACCESS_KEY=$(printf '%s' "$CF_API_TOKEN" | shasum -a 256 | awk '{print $1}')
+
+  local code
+  code=$(curl -sS -o /dev/null -w '%{http_code}' \
+    "https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT_ID/r2/buckets/$R2_BUCKET" \
+    -H "Authorization: Bearer $CF_API_TOKEN") || code=000
+  case "$code" in
+    200) return 0 ;;
+    404)
+      step "Stockage de l'état Terraform (R2)"
+      plan_line create "bucket R2 « $R2_BUCKET »"
+      confirm_or_die "Créer ce bucket ?"
+      curl -fsS -X POST "https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT_ID/r2/buckets" \
+        -H "Authorization: Bearer $CF_API_TOKEN" -H "Content-Type: application/json" \
+        -d "$(jq -n --arg n "$R2_BUCKET" '{name:$n}')" > /dev/null \
+        || die "création du bucket impossible : R2 est-il activé sur le compte ?"
+      ok "Bucket « $R2_BUCKET » créé"
+      ;;
+    403) die "accès R2 refusé : ajoute « Workers R2 Storage · Edit » au token et active R2 dans le dashboard." ;;
+    *) die "réponse inattendue de R2 (HTTP $code). R2 est-il activé sur le compte ?" ;;
+  esac
+}
+
+# =====================================================================
 # Terraform (état dans R2)
 # =====================================================================
 tf_env() {
+  r2_prepare
   export CLOUDFLARE_API_TOKEN="$CF_API_TOKEN"
   export AWS_ACCESS_KEY_ID="$R2_ACCESS_KEY_ID" AWS_SECRET_ACCESS_KEY="$R2_SECRET_ACCESS_KEY"
   export TF_IN_AUTOMATION=1
@@ -215,26 +286,213 @@ EOF
   )
 }
 
-# tf_apply <shared|host> <clé d'état> <libellé>
-tf_apply() {
-  local dir=$1 key=$2 label=$3 rc=0
-  local plan="$HS_CACHE_DIR/tf-$dir/plan.tfplan"
-  tf_run "$dir" "$key" plan -input=false -lock-timeout=60s -detailed-exitcode -out="$plan" || rc=$?
-  case $rc in
-    0) ok "$label : rien à changer" ;;
-    2)
-      if [ "$ASSUME_YES" -ne 1 ] && ! confirm "Appliquer ces changements ($label) ?" o; then
-        rm -f "$plan"; die "annulé."
-      fi
-      tf_run "$dir" "$key" apply -input=false -lock-timeout=60s "$plan"
-      ok "$label : appliqué"
-      ;;
-    *) rm -f "$plan"; die "terraform plan a échoué ($label)." ;;
-  esac
-  rm -f "$plan"
+tf_output() { tf_run "$1" "$2" output -raw "$3"; }
+
+# --- Reprise des ressources qui existent déjà sur Cloudflare ---------
+# adopt <adresse terraform> <id d'import> <description pour l'utilisateur>
+adopt() {
+  local addr=$1 id=$2 desc=$3
+  printf '%s\n' "$STATE_LIST" | grep -qxF "$addr" && return 0   # déjà géré
+  printf 'import {\n  to = %s\n  id = "%s"\n}\n\n' "$addr" "$id" >> "$IMPORT_FILE"
+  ADOPT+=("$desc")
 }
 
-tf_output() { tf_run "$1" "$2" output -raw "$3"; }
+detect_shared() {
+  local a=$CF_ACCOUNT_ID trig="trigger.$DOMAIN" ns dom apps line
+
+  ns=$(cf_read "/accounts/$a/storage/kv/namespaces?per_page=100" "KV" \
+    | jq -r --arg t "$TRIGGER_KV_TITLE" 'first(.result[] | select(.title==$t) | .id) // empty')
+  [ -n "$ns" ] && adopt cloudflare_workers_kv_namespace.trigger "$a/$ns" \
+    "KV « $TRIGGER_KV_TITLE » (son contenu est conservé)"
+
+  if cf_read "/accounts/$a/workers/scripts" "Workers" \
+    | jq -e --arg s "$TRIGGER_SCRIPT" '.result[] | select(.id==$s)' > /dev/null; then
+    adopt cloudflare_workers_script.trigger "$a/$TRIGGER_SCRIPT" \
+      "Worker « $TRIGGER_SCRIPT » (code, KV et secrets remplacés)"
+  fi
+
+  dom=$(cf_read "/accounts/$a/workers/domains?hostname=$trig" "domaines Workers" \
+    | jq -r '.result[0] // empty | "\(.id)\t\(.service)"')
+  [ -n "$dom" ] && adopt cloudflare_workers_custom_domain.trigger "$a/${dom%%"$TAB"*}" \
+    "Domaine « $trig » (pointe aujourd'hui vers le Worker « ${dom#*"$TAB"} »)"
+
+  apps=$(cf_read "/accounts/$a/access/apps?per_page=100" "applications Access")
+  line=$(printf '%s' "$apps" | jq -r --arg d "$trig" \
+    'first(.result[] | select(.domain==$d) | "\(.id)\t\(.name)") // empty')
+  [ -n "$line" ] && adopt cloudflare_zero_trust_access_application.trigger_ui "accounts/$a/${line%%"$TAB"*}" \
+    "App Access « ${line#*"$TAB"} » sur $trig (policies remplacées par : ton email)"
+  line=$(printf '%s' "$apps" | jq -r --arg d "$trig/poll" \
+    'first(.result[] | select(.domain==$d or any(.destinations[]?; .uri==$d)) | "\(.id)\t\(.name)") // empty')
+  [ -n "$line" ] && adopt cloudflare_zero_trust_access_application.trigger_machines "accounts/$a/${line%%"$TAB"*}" \
+    "App Access « ${line#*"$TAB"} » sur $trig/poll et /ack (bypass pour les machines)"
+  return 0
+}
+
+detect_host() {
+  local a=$CF_ACCOUNT_ID z=$CF_ZONE_ID fqdn="$SSH_SUBDOMAIN.$DOMAIN" tid rec line
+
+  tid=$(cf_read "/accounts/$a/cfd_tunnel?name=$HOST_NAME&is_deleted=false" "tunnels" \
+    | jq -r --arg n "$HOST_NAME" '[.result[] | select(.name==$n)][0].id // empty')
+  if [ -n "$tid" ]; then
+    adopt cloudflare_zero_trust_tunnel_cloudflared.this "$a/$tid" "Tunnel « $HOST_NAME » ($tid)"
+    adopt cloudflare_zero_trust_tunnel_cloudflared_config.this "$a/$tid" \
+      "Routes du tunnel « $HOST_NAME » (remplacées par : $fqdn → SSH localhost:22)"
+  fi
+
+  rec=$(cf_read "/zones/$z/dns_records?name=$fqdn" "DNS" \
+    | jq -r '.result[0] // empty | "\(.id)\t\(.type) → \(.content)"')
+  [ -n "$rec" ] && adopt cloudflare_dns_record.ssh "$z/${rec%%"$TAB"*}" \
+    "DNS « $fqdn » (aujourd'hui : ${rec#*"$TAB"})"
+
+  line=$(cf_read "/accounts/$a/access/apps?per_page=100" "applications Access" \
+    | jq -r --arg d "$fqdn" 'first(.result[] | select(.domain==$d) | "\(.id)\t\(.name)") // empty')
+  [ -n "$line" ] && adopt cloudflare_zero_trust_access_application.ssh "accounts/$a/${line%%"$TAB"*}" \
+    "App Access « ${line#*"$TAB"} » sur $fqdn (policies remplacées par : ton email)"
+  return 0
+}
+
+# Résumé lisible du plan : une ligne par ressource touchée.
+plan_summary() {
+  local dir=$1 key=$2 plan=$3 act addr imp kind
+  tf_run "$dir" "$key" show -json "$plan" | jq -r '
+    .resource_changes[]?
+    | select((.change.actions != ["no-op"] and .change.actions != ["read"]) or .change.importing != null)
+    | [(.change.actions | join(",")), .address, (if .change.importing then "import" else "" end)] | @tsv' |
+    while IFS=$'\t' read -r act addr imp; do
+      case "$act" in
+        create) kind=create ;;
+        update) kind=update ;;
+        delete) kind=delete ;;
+        "delete,create"|"create,delete") kind=replace ;;
+        *) kind=import ;;
+      esac
+      if [ -n "$imp" ] && [ "$kind" != import ]; then addr="$addr (repris)"; fi
+      plan_line "$kind" "$addr"
+    done
+}
+
+# tf_stage <shared|host> <clé d'état> <titre> <fonction de détection>
+tf_stage() {
+  local dir=$1 key=$2 title=$3 detect=$4 rc=0
+  step "$title"
+
+  IMPORT_FILE="$HS_HOME/terraform/$dir/zz_adopt.tf"
+  rm -f "$IMPORT_FILE"
+  CLEANUP_FILES+=("$IMPORT_FILE")
+  STATE_LIST=$(tf_run "$dir" "$key" state list 2> /dev/null || true)
+  ADOPT=()
+  "$detect"
+
+  if [ ${#ADOPT[@]} -gt 0 ]; then
+    printf '\n'
+    warn "Ces ressources existent déjà sur Cloudflare (créées hors de homeserver)."
+    warn "Elles vont être reprises et leurs réglages écrasés :"
+    local d
+    for d in "${ADOPT[@]}"; do printf '      %s⚠%s  %s\n' "$C_YELLOW" "$C_RESET" "$d"; done
+    printf '\n'
+  fi
+
+  local plan="$HS_CACHE_DIR/tf-$dir/plan.tfplan"
+  CLEANUP_FILES+=("$plan")
+  info "Calcul des changements (avant → après)…"
+  tf_run "$dir" "$key" plan -input=false -lock-timeout=60s -detailed-exitcode -out="$plan" || rc=$?
+  case $rc in
+    0) ok "Rien à changer" ;;
+    2)
+      printf '\n    %sRésumé%s\n' "$C_BLUE" "$C_RESET"
+      plan_summary "$dir" "$key" "$plan"
+      printf '\n'
+      confirm_or_die "Appliquer ces changements ?"
+      tf_run "$dir" "$key" apply -input=false -lock-timeout=60s "$plan"
+      ok "Appliqué"
+      ;;
+    *) die "terraform plan a échoué." ;;
+  esac
+  rm -f "$plan" "$IMPORT_FILE"
+}
+
+# =====================================================================
+# healthchecks.io
+# =====================================================================
+hc_stage() {
+  step "Sonde healthchecks.io"
+  local list cur t g
+  list=$(curl -fsS https://healthchecks.io/api/v3/checks/ -H "X-Api-Key: $HC_API_KEY") \
+    || die "healthchecks.io inaccessible."
+  cur=$(printf '%s' "$list" | jq -c --arg n "$HOST_NAME" '[.checks[] | select(.name==$n)][0] // empty')
+  if [ -z "$cur" ]; then
+    plan_line create "sonde « $HOST_NAME » (signal toutes les 5 min, alerte après 10 min de retard)"
+    confirm_or_die "Créer la sonde ?"
+  else
+    t=$(printf '%s' "$cur" | jq -r '.timeout // empty')
+    g=$(printf '%s' "$cur" | jq -r '.grace // empty')
+    if [ "$t" != "300" ] || [ "$g" != "600" ]; then
+      warn "Une sonde « $HOST_NAME » existe déjà : elle va être reprise et ses réglages écrasés."
+      plan_line update "sonde « $HOST_NAME » : période ${t:-?}s → 300s, délai ${g:-?}s → 600s"
+      confirm_or_die "Appliquer ?"
+    else
+      ok "Sonde « $HOST_NAME » déjà en place"
+    fi
+  fi
+  HC_URL=$(curl -fsS -X POST https://healthchecks.io/api/v3/checks/ \
+    -H "X-Api-Key: $HC_API_KEY" -H "Content-Type: application/json" \
+    -d "$(jq -n --arg n "$HOST_NAME" '{name:$n, tags:"homeserver", timeout:300, grace:600, unique:["name"], channels:"*"}')" \
+    | jq -r '.ping_url // empty')
+  [ -n "$HC_URL" ] || die "création de la sonde healthchecks impossible."
+}
+
+# =====================================================================
+# Ansible : simulation (--check --diff), confirmation, application
+# =====================================================================
+ansible_stage() {
+  local trigger_url=$1 tunnel_token=$2 poll_token=$3
+  step "Configuration du Mac"
+
+  local vars="$HS_CACHE_DIR/ansible-vars.json" become="$HS_CACHE_DIR/become.pw" pw
+  CLEANUP_FILES+=("$vars" "$become")
+  ( umask 077
+    jq -n \
+      --arg host "$HOST_NAME" \
+      --argjson set_hostname "${SET_HOSTNAME:-false}" \
+      --rawfile keys "$HS_CONF_DIR/authorized_keys" \
+      --arg tunnel_token "$tunnel_token" \
+      --arg poll_token "$poll_token" \
+      --arg trigger_url "$trigger_url" \
+      --arg hc_url "$HC_URL" \
+      --arg ts_authkey "$TS_AUTHKEY" \
+      '{hs_host_name:$host, hs_set_hostname:$set_hostname,
+        hs_ssh_keys: ($keys | split("\n") | map(select(test("^(ssh-|ecdsa-|sk-)")))),
+        hs_tunnel_token:$tunnel_token, hs_poll_token:$poll_token,
+        hs_trigger_url:$trigger_url, hs_hc_ping_url:$hc_url, hs_ts_authkey:$ts_authkey}' > "$vars"
+  )
+
+  ask_secret pw "Mot de passe de ta session (sudo)"
+  printf '%s\n' "$pw" | sudo -S -k -v 2> /dev/null || die "mot de passe incorrect."
+  ( umask 077; printf '%s\n' "$pw" > "$become" )
+  pw=""
+
+  local args=(-i "$HS_HOME/ansible/inventory.yml" "$HS_HOME/ansible/site.yml"
+    -e "@$vars" --become-password-file "$become")
+  export ANSIBLE_CONFIG="$HS_HOME/ansible/ansible.cfg"
+  export ANSIBLE_DISPLAY_OK_HOSTS=false ANSIBLE_DISPLAY_SKIPPED_HOSTS=false ANSIBLE_FORCE_COLOR=1
+
+  info "Simulation : seules les tâches qui changeraient quelque chose sont affichées, avec leur diff."
+  local out rc=0
+  out=$(ansible-playbook "${args[@]}" --check --diff 2>&1 | tee /dev/tty; exit "${PIPESTATUS[0]}") || rc=$?
+  [ $rc -eq 0 ] || die "la simulation a échoué (voir ci-dessus), rien n'a été modifié."
+
+  local changed
+  changed=$(printf '%s' "$out" | sed 's/\x1b\[[0-9;]*m//g' | grep -Eo 'changed=[0-9]+' | tail -1 | cut -d= -f2)
+  if [ "${changed:-0}" -eq 0 ]; then
+    ok "Le Mac est déjà à jour"
+    return 0
+  fi
+
+  printf '\n'
+  confirm_or_die "Appliquer ces $changed changement(s) sur le Mac ?"
+  ansible-playbook "${args[@]}" --diff || die "Ansible a échoué (voir ci-dessus). Tu peux relancer « homeserver apply »."
+  ok "Mac configuré"
+}
 
 # =====================================================================
 # Application complète
@@ -246,62 +504,28 @@ run_all() {
   [ -n "${HOST_NAME:-}" ] || die "machine non configurée : lance « homeserver setup »."
   tf_env
 
-  step "Cloudflare : ressources communes (Worker de secours, policies Access)"
   export TF_VAR_access_email="$ACCESS_EMAIL"
-  tf_apply shared "shared.tfstate" "ressources communes"
+  tf_stage shared "shared.tfstate" "Cloudflare : ressources communes (page de secours, policies Access)" detect_shared
   local kv_id policy_id trigger_url
   kv_id=$(tf_output shared shared.tfstate kv_namespace_id)
   policy_id=$(tf_output shared shared.tfstate owner_policy_id)
   trigger_url=$(tf_output shared shared.tfstate trigger_url)
 
-  step "Cloudflare : tunnel et accès SSH de $HOST_NAME"
   export TF_VAR_host_name="$HOST_NAME" TF_VAR_ssh_subdomain="$SSH_SUBDOMAIN"
   export TF_VAR_kv_namespace_id="$kv_id" TF_VAR_owner_policy_id="$policy_id"
   local host_key="hosts/$HOST_NAME.tfstate"
-  tf_apply host "$host_key" "machine $HOST_NAME"
+  tf_stage host "$host_key" "Cloudflare : tunnel et accès SSH de $HOST_NAME" detect_host
   local tunnel_token poll_token
   tunnel_token=$(tf_output host "$host_key" tunnel_token)
   poll_token=$(tf_output host "$host_key" poll_token)
 
-  step "healthchecks.io : sonde de $HOST_NAME"
-  local hc_url
-  hc_url=$(curl -fsS -X POST https://healthchecks.io/api/v3/checks/ \
-    -H "X-Api-Key: $HC_API_KEY" -H "Content-Type: application/json" \
-    -d "$(jq -n --arg n "$HOST_NAME" '{name:$n, tags:"homeserver", timeout:300, grace:600, unique:["name"], channels:"*"}')" \
-    | jq -r '.ping_url // empty')
-  [ -n "$hc_url" ] || die "création de la sonde healthchecks impossible."
-  ok "Sonde prête"
-
-  step "Configuration du Mac (Ansible)"
-  info "Le mot de passe demandé (BECOME password) est celui de ta session."
-  local vars="$HS_CACHE_DIR/ansible-vars.json"
-  ( umask 077
-    jq -n \
-      --arg host "$HOST_NAME" \
-      --argjson set_hostname "${SET_HOSTNAME:-false}" \
-      --rawfile keys "$HS_CONF_DIR/authorized_keys" \
-      --arg tunnel_token "$tunnel_token" \
-      --arg poll_token "$poll_token" \
-      --arg trigger_url "$trigger_url" \
-      --arg hc_url "$hc_url" \
-      --arg ts_authkey "$TS_AUTHKEY" \
-      '{hs_host_name:$host, hs_set_hostname:$set_hostname,
-        hs_ssh_keys: ($keys | split("\n") | map(select(test("^(ssh-|ecdsa-|sk-)")))),
-        hs_tunnel_token:$tunnel_token, hs_poll_token:$poll_token,
-        hs_trigger_url:$trigger_url, hs_hc_ping_url:$hc_url, hs_ts_authkey:$ts_authkey}' > "$vars"
-  )
-  local rc=0
-  ANSIBLE_CONFIG="$HS_HOME/ansible/ansible.cfg" ansible-playbook \
-    -i "$HS_HOME/ansible/inventory.yml" "$HS_HOME/ansible/site.yml" \
-    -e "@$vars" --ask-become-pass || rc=$?
-  rm -f "$vars"
-  [ $rc -eq 0 ] || die "Ansible a échoué (voir ci-dessus). Tu peux relancer « homeserver apply »."
-
+  hc_stage
+  ansible_stage "$trigger_url" "$tunnel_token" "$poll_token"
   summary "$trigger_url"
 }
 
 summary() {
-  step "Terminé 🎉"
+  step "Terminé"
   local ts_name
   ts_name=$(tailscale status --json 2> /dev/null | jq -r '.Self.DNSName // empty' | sed 's/\.$//')
   cat << EOF
@@ -328,6 +552,7 @@ EOF
 # =====================================================================
 cmd_setup() {
   printf '\n%shomeserver%s — transforme ce Mac en serveur accessible à distance\n' "$C_BLUE" "$C_RESET"
+  info "Chaque étape affiche ce qui va changer et attend ta confirmation."
   ensure_deps
   wizard_credentials
   wizard_host
@@ -337,7 +562,14 @@ cmd_setup() {
 
 cmd_update() {
   step "Mise à jour du repo"
+  local before
+  before=$(git -C "$HS_HOME" rev-parse --short HEAD)
   git -C "$HS_HOME" pull --ff-only
+  if [ "$before" != "$(git -C "$HS_HOME" rev-parse --short HEAD)" ]; then
+    git -C "$HS_HOME" log --oneline "$before..HEAD" | sed 's/^/    /'
+  else
+    ok "Déjà à la dernière version"
+  fi
   ensure_deps
   load_env "$CRED_FILE"; load_env "$HOST_FILE"
   if [ "$(tailscale status --json 2> /dev/null | jq -r '.BackendState // empty')" != "Running" ]; then
@@ -352,11 +584,13 @@ cmd_apply() {
 }
 
 svc_state() {
-  local label=$1 out pid
+  local label=$1 out pid code
   if out=$(sudo launchctl print "system/$label" 2> /dev/null); then
     pid=$(printf '%s' "$out" | awk '/^\tpid =/{print $3; exit}')
-    if [ -n "$pid" ]; then ok "$label (pid $pid)"; else
-      local code; code=$(printf '%s' "$out" | awk -F'= ' '/last exit code/{print $2; exit}')
+    if [ -n "$pid" ]; then
+      ok "$label (pid $pid)"
+    else
+      code=$(printf '%s' "$out" | awk -F'= ' '/last exit code/{print $2; exit}')
       ok "$label (planifié, dernier code ${code:-?})"
     fi
   else
@@ -392,7 +626,11 @@ cmd_doctor() {
   check "cloudflared tourne" "pgrep -x cloudflared"
   check "Démon Tailscale à jour" "[ \"\$(/usr/local/bin/tailscaled --version | head -1)\" = \"\$($(brew_prefix)/bin/tailscaled --version | head -1)\" ]"
   check "Accès Internet" "curl -fsS -m 5 -o /dev/null https://1.1.1.1/cdn-cgi/trace"
-  [ $bad -eq 0 ] && printf '\n    Tout est bon.\n' || printf '\n    Lance « homeserver apply » pour corriger ce qui peut l'\''être automatiquement.\n'
+  if [ $bad -eq 0 ]; then
+    printf '\n    Tout est bon.\n'
+  else
+    printf '\n    Lance « homeserver apply » pour corriger ce qui peut l'\''être automatiquement.\n'
+  fi
 }
 
 cmd_trigger_secret() {
@@ -404,7 +642,7 @@ cmd_trigger_secret() {
   printf '\n'
 }
 
-usage() { sed -n '2,13p' "$SELF" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,14p' "$SELF" | sed 's/^# \{0,1\}//'; }
 
 main() {
   local cmd=${1:-help}; shift || true

@@ -1,27 +1,53 @@
-- name: Supprimer les anciens services de l'installation manuelle
-  become: true
-  ansible.builtin.shell: |
-    if [ -f "/Library/LaunchDaemons/{{ item }}.plist" ]; then
-      launchctl bootout "system/{{ item }}" 2>/dev/null || true
-      rm -f "/Library/LaunchDaemons/{{ item }}.plist"
-      echo removed
-    fi
+# ---------------------------------------------------------------- anciens services
+- name: Anciens services de l'installation manuelle
+  ansible.builtin.stat:
+    path: "/Library/LaunchDaemons/{{ item }}.plist"
   loop: "{{ hs_legacy_labels }}"
   register: legacy
-  changed_when: "'removed' in legacy.stdout"
 
+- name: Anciens services (prévu)
+  ansible.builtin.debug:
+    msg: "⚠ suppression de l'ancien service {{ item.item }} (remplacé par com.homeserver.*)"
+  loop: "{{ legacy.results }}"
+  loop_control: { label: "{{ item.item }}" }
+  changed_when: true
+  when: ansible_check_mode and item.stat.exists
+
+- name: Supprimer les anciens services
+  become: true
+  ansible.builtin.shell: |
+    launchctl bootout "system/{{ item.item }}" 2>/dev/null || true
+    rm -f "/Library/LaunchDaemons/{{ item.item }}.plist"
+  loop: "{{ legacy.results }}"
+  loop_control: { label: "{{ item.item }}" }
+  when: not ansible_check_mode and item.stat.exists
+
+# ---------------------------------------------------------------- veille
 - name: Lire les réglages d'énergie
   ansible.builtin.command: pmset -g
   register: pmset_g
   changed_when: false
+  check_mode: false
+
+- name: Anti-veille à appliquer ?
+  ansible.builtin.set_fact:
+    pmset_needed: >-
+      {{ pmset_g.stdout is not search('SleepDisabled[ \t]+1')
+         or pmset_g.stdout is not search('(?m)^[ \t]*sleep[ \t]+0([ \t]|$)')
+         or pmset_g.stdout is not search('(?m)^[ \t]*powernap[ \t]+0([ \t]|$)') }}
+
+- name: Anti-veille (prévu)
+  ansible.builtin.debug:
+    msg:
+      - "→ pmset -a sleep 0 disablesleep 1 displaysleep 10 womp 1 powernap 0"
+      - "avant : {{ pmset_g.stdout_lines | select('search', '(SleepDisabled|^ *sleep |powernap|displaysleep|womp)') | map('trim') | join(' | ') }}"
+  changed_when: true
+  when: ansible_check_mode and pmset_needed | bool
 
 - name: Désactiver la veille (même capot fermé)
   become: true
   ansible.builtin.command: pmset -a sleep 0 disablesleep 1 displaysleep 10 womp 1 powernap 0
-  when: >-
-    pmset_g.stdout is not search('SleepDisabled[ \t]+1')
-    or pmset_g.stdout is not search('(?m)^[ \t]*sleep[ \t]+0([ \t]|$)')
-    or pmset_g.stdout is not search('(?m)^[ \t]*powernap[ \t]+0([ \t]|$)')
+  when: not ansible_check_mode and pmset_needed | bool
 
 - name: Réappliquer l'anti-veille à chaque démarrage
   ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/launchd.yml"
@@ -29,20 +55,32 @@
     ld_label: com.homeserver.pmset
     ld_template: "{{ role_path }}/templates/com.homeserver.pmset.plist.j2"
 
-- name: Nom réseau du Mac
-  become: true
-  ansible.builtin.shell: |
-    changed=0
-    for k in ComputerName LocalHostName HostName; do
-      if [ "$(scutil --get $k 2>/dev/null)" != "{{ hs_host_name }}" ]; then
-        scutil --set $k "{{ hs_host_name }}"; changed=1
-      fi
-    done
-    echo $changed
-  register: hn
-  changed_when: hn.stdout == "1"
+# ---------------------------------------------------------------- nom réseau
+- name: Noms actuels du Mac
+  ansible.builtin.command: "scutil --get {{ item }}"
+  loop: [ComputerName, LocalHostName, HostName]
+  register: hn_cur
+  changed_when: false
+  failed_when: false
+  check_mode: false
   when: hs_set_hostname | bool
 
+- name: Nom réseau (prévu)
+  ansible.builtin.debug:
+    msg: "⚠ {{ item.item }} : « {{ item.stdout | default('', true) }} » → « {{ hs_host_name }} »"
+  loop: "{{ hn_cur.results | default([]) }}"
+  loop_control: { label: "{{ item.item }}" }
+  changed_when: true
+  when: hs_set_hostname | bool and ansible_check_mode and item.stdout | default('') != hs_host_name
+
+- name: Renommer le Mac
+  become: true
+  ansible.builtin.command: "scutil --set {{ item.item }} {{ hs_host_name }}"
+  loop: "{{ hn_cur.results | default([]) }}"
+  loop_control: { label: "{{ item.item }}" }
+  when: hs_set_hostname | bool and not ansible_check_mode and item.stdout | default('') != hs_host_name
+
+# ---------------------------------------------------------------- mises à jour
 - name: Mises à jour macOS manuelles (réponses de sécurité automatiques)
   become: true
   community.general.osx_defaults:

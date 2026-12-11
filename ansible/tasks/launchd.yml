@@ -16,17 +16,24 @@
   register: ld_print
   changed_when: false
   failed_when: false
+  check_mode: false
+
+- name: "{{ ld_label }} : prévu"
+  ansible.builtin.debug:
+    msg: "→ {{ 'chargement du service' if ld_print.rc != 0 else 'rechargement du service (nouvelle version)' }}"
+  changed_when: true
+  when: ansible_check_mode and (ld_plist.changed or ld_print.rc != 0)
 
 - name: "{{ ld_label }} : déchargement de l'ancienne version"
   become: true
   ansible.builtin.command: "launchctl bootout system/{{ ld_label }}"
-  when: ld_plist.changed and ld_print.rc == 0
+  when: not ansible_check_mode and ld_plist.changed and ld_print.rc == 0
   failed_when: false
 
 - name: "{{ ld_label }} : chargement"
   become: true
   ansible.builtin.command: "launchctl bootstrap system /Library/LaunchDaemons/{{ ld_label }}.plist"
-  when: ld_plist.changed or ld_print.rc != 0
+  when: not ansible_check_mode and (ld_plist.changed or ld_print.rc != 0)
   register: ld_boot
   until: ld_boot.rc == 0
   retries: 5

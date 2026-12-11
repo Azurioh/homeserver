@@ -1,4 +1,6 @@
 # Configuration d'une machine homeserver (exécutée en local par `homeserver setup|update|apply`).
+# Compatible --check --diff : en simulation, les commandes sont remplacées par des messages
+# « → … » (comptés comme changements) et rien n'est modifié.
 # Variables fournies par la CLI (-e @fichier) :
 #   hs_host_name, hs_set_hostname, hs_ssh_keys, hs_tunnel_token, hs_poll_token,
 #   hs_trigger_url, hs_hc_ping_url, hs_ts_authkey
@@ -26,6 +28,7 @@
       ansible.builtin.command: brew --prefix
       register: brew_prefix
       changed_when: false
+      check_mode: false
 
     - name: Chemins des outils
       ansible.builtin.set_fact:

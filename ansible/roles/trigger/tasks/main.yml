@@ -8,6 +8,13 @@
     mode: "0700"
     validate: /bin/bash -n %s
   no_log: true
+  register: trigger_script
+
+- name: Script du trigger (prévu)
+  ansible.builtin.debug:
+    msg: "⚠ {{ hs_sbin }}/homeserver-trigger.sh sera remplacé (diff masqué : le fichier contient le token)"
+  changed_when: true
+  when: ansible_check_mode and trigger_script.changed
 
 - name: Service du trigger (toutes les 2 min)
   ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/launchd.yml"

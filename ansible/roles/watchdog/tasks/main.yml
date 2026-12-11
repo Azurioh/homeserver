@@ -3,6 +3,7 @@
     networksetup -listallhardwareports | awk '/Hardware Port: Wi-Fi/{getline; print $2; exit}'
   register: hw_wifi
   changed_when: false
+  check_mode: false
 
 - name: Retenir l'interface Wi-Fi
   ansible.builtin.set_fact:

@@ -23,6 +23,7 @@
 - name: sshd lit bien sshd_config.d
   ansible.builtin.command: grep -Eq '^Include /etc/ssh/sshd_config.d/\*' /etc/ssh/sshd_config
   changed_when: false
+  check_mode: false
 
 - name: Durcissement SSH (clé uniquement)
   become: true
@@ -39,6 +40,7 @@
   ansible.builtin.command: "/usr/sbin/sshd -T -C addr=127.0.0.1,user={{ hs_user }},host=localhost"
   register: sshd_eff
   changed_when: false
+  when: not ansible_check_mode
 
 - name: Les mots de passe sont refusés via le tunnel
   ansible.builtin.assert:
@@ -49,3 +51,4 @@
       sshd accepte encore les mots de passe pour 127.0.0.1. Vérifie qu'aucun autre fichier de
       /etc/ssh/sshd_config.d/ (ou un bloc Match) ne les réactive.
     quiet: true
+  when: not ansible_check_mode

@@ -19,6 +19,15 @@ Ce que la machine obtient :
 
 Relancer la commande sur une machine déjà configurée ne change que ce qui diffère : c'est la même procédure pour installer, réparer et mettre à jour.
 
+**Rien n'est modifié sans ton accord.** Chaque étape affiche d'abord ce qui va changer, puis attend ta confirmation :
+
+| Étape | Aperçu affiché |
+|---|---|
+| Bucket R2 | création si absent |
+| Cloudflare (commun, puis machine) | ressources existantes reprises et écrasées (⚠), diff Terraform complet, résumé `+ créé / ~ modifié / ± remplacé / - supprimé` |
+| healthchecks.io | création, ou réglages avant → après d'une sonde existante |
+| Mac | simulation Ansible (`--check --diff`) : fichiers avant → après, commandes prévues (→), éléments écrasés (⚠) |
+
 ---
 
 ## Avant la première installation
@@ -41,6 +50,7 @@ Garde-les dans un endroit sûr (app Mots de passe d'Apple, par exemple) : chaque
 | Account · Access: Apps and Policies | Edit |
 | Account · Workers Scripts | Edit |
 | Account · Workers KV Storage | Edit |
+| Account · Workers R2 Storage | Edit |
 | Account · Account Settings | Read |
 | Zone · DNS | Edit |
 | Zone · Workers Routes | Edit |
@@ -48,14 +58,11 @@ Garde-les dans un endroit sûr (app Mots de passe d'Apple, par exemple) : chaque
 
 Ressources de zone : ton domaine uniquement.
 
-**2. Stockage de l'état Terraform (R2)**
-- R2 > *Create bucket* : `homeserver-tfstate`
-- R2 > *Manage API tokens* > *Create API token* : **Object Read & Write**, limité à ce bucket.
-  Note l'*Access Key ID* et le *Secret Access Key*.
+**R2** doit être activé une fois sur le compte (onglet R2 du dashboard). Le bucket `homeserver-tfstate` qui stocke l'état Terraform est créé par le script, et ses clés d'accès sont dérivées du token ci-dessus : rien d'autre à préparer.
 
-**3. healthchecks.io** — Projet > Settings > API Access > clé **read-write**.
+**2. healthchecks.io** — Projet > Settings > API Access > clé **read-write**.
 
-**4. Tailscale** (seulement si la machine n'est pas déjà connectée) — console > Settings > Keys > *Generate auth key*.
+**3. Tailscale** (seulement si la machine n'est pas déjà connectée) — console > Settings > Keys > *Generate auth key*.
 
 ---
 
@@ -103,7 +110,7 @@ puis `ssh <user>@ssh-<machine>.exemple.fr` (le navigateur s'ouvre pour l'OTP).
 
 ```
 install.sh            → installe Homebrew/git, clone dans /opt/homeserver, lance l'assistant
-bin/homeserver        → CLI (assistant, Terraform, healthchecks, Ansible)
+bin/homeserver        → CLI (assistant, aperçus, Terraform, healthchecks, Ansible)
 terraform/shared      → Worker de secours + KV, policies Access, page trigger   (état R2 : shared.tfstate)
 terraform/host        → tunnel, route SSH, DNS, app Access, token du trigger    (état R2 : hosts/<nom>.tfstate)
 ansible/              → configuration de la machine (rôles base, ssh, tailscale, cloudflared, watchdog, trigger)
@@ -119,20 +126,23 @@ Sur la machine : scripts dans `/usr/local/sbin/homeserver-*.sh` (root, 700), ser
 
 ---
 
-## Migrer une machine configurée à la main
+## Machine ou compte déjà configurés à la main
 
-Les ressources créées à la main portent des noms qui entrent en conflit avec celles de Terraform. Supprime-les **avant** le premier `homeserver setup` (reste connecté via Tailscale, qui n'est pas touché) :
+Pas besoin de nettoyer avant. Le script détecte ce qui existe déjà et te le liste avant d'y toucher :
 
-**Cloudflare**
-1. Zero Trust > Access controls > Applications : supprime les apps `ssh-…` et `trigger…`.
-2. Zero Trust > Access controls > Policies : supprime `Alan only` et `Bypass machine`.
-3. Networking > Tunnels : supprime le tunnel de la machine (le SSH via Cloudflare coupe jusqu'à la fin de l'installation).
-4. DNS : supprime les enregistrements `ssh-…` et `trigger` s'ils restent.
-5. Workers : supprime `homeserver-trigger` (et son domaine personnalisé), puis la KV `homeserver-trigger`.
+```
+⚠ Ces ressources existent déjà sur Cloudflare (créées hors de homeserver).
+⚠ Elles vont être reprises et leurs réglages écrasés :
+   ⚠  Tunnel « home-macbook-m4 » (2a1c7def-…)
+   ⚠  DNS « ssh-m4.exemple.fr » (aujourd'hui : CNAME → 2a1c…cfargotunnel.com)
+   ⚠  App Access « ssh-m4 » sur ssh-m4.exemple.fr (policies remplacées par : ton email)
+```
 
-**healthchecks.io** : renomme l'ancienne sonde avec le nom de la machine (elle sera réutilisée) ou supprime-la.
+Elles sont importées dans Terraform (pas de doublon, pas de suppression) puis mises en conformité ; le diff qui suit montre exactement ce qui change. Sont détectés : tunnel du même nom, enregistrement DNS SSH, apps Access du sous-domaine SSH et de la page de secours, Worker, KV et domaine de la page de secours, sonde healthchecks du même nom.
 
-**Sur le Mac** : rien à faire. Les anciens services `fr.alancunin.*` sont retirés et cloudflared est réinstallé avec le nouveau tunnel automatiquement. `/etc/ssh/sshd_config.d/100-hardening.conf` peut rester (mêmes réglages) ou être supprimé.
+Sur le Mac, la simulation signale de la même façon les anciens services `fr.alancunin.*` (retirés), le service cloudflared lié à un autre tunnel (remplacé) et les scripts existants (diff avant → après).
+
+Ce qui n'est pas repris reste en place et inutilisé, par exemple d'anciennes policies Access : tu peux les supprimer à la main quand tu veux.
 
 ---
 
