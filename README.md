@@ -62,7 +62,18 @@ Ressources de zone : ton domaine uniquement.
 
 **2. healthchecks.io** — Projet > Settings > API Access > clé **read-write**.
 
-**3. Tailscale** (seulement si la machine n'est pas déjà connectée) — console > Settings > Keys > *Generate auth key*.
+**3. Tailscale** — deux options, l'assistant te demande laquelle :
+
+- **Client OAuth (recommandé)** : le script génère lui-même une clé à usage unique pour chaque nouvelle machine et lui donne le tag `tag:homeserver`. Les machines taguées n'ont pas d'expiration de clé : plus rien à faire dans la console. À préparer une fois :
+  1. *Access controls* : déclarer le tag dans la politique :
+     ```json
+     "tagOwners": { "tag:homeserver": ["autogroup:admin"] }
+     ```
+     Si ta politique n'autorise pas déjà tout le monde vers tout le monde, ajoute une règle qui laisse tes appareils joindre `tag:homeserver`.
+  2. *Settings > Trust credentials (OAuth clients) > Generate* : scope **Keys > Auth Keys : Write**, tag **`tag:homeserver`**. Note le *Client ID* et le *Client secret*.
+- **Auth key manuelle** : console > Settings > Keys > *Generate auth key* (usage unique, non éphémère), demandée seulement quand une machine n'est pas encore connectée. Pense ensuite à désactiver l'expiration de la clé de la machine.
+
+Une machine déjà connectée n'est pas modifiée : elle garde son propriétaire actuel (pas de tag). `homeserver setup --reconfigure` permet de passer en OAuth plus tard.
 
 ---
 

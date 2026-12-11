@@ -22,6 +22,8 @@ export HS_HOME
 ASSUME_YES=0
 RECONFIGURE=0
 TS_AUTHKEY=""
+TS_TAGS=""
+TS_NEED_AUTH=0
 R2_BUCKET="${R2_BUCKET:-homeserver-tfstate}"
 TRIGGER_KV_TITLE="homeserver-trigger"
 TRIGGER_SCRIPT="homeserver-trigger"
@@ -134,8 +136,77 @@ EOF
     || die "clé healthchecks.io refusée."
   ok "Clé healthchecks.io valide"
 
-  save_env "$CRED_FILE" CF_API_TOKEN CF_ACCOUNT_ID CF_ZONE_ID DOMAIN ACCESS_EMAIL HC_API_KEY
+  save_credentials
   ok "Enregistré dans $CRED_FILE (lisible par toi seul)"
+}
+
+save_credentials() {
+  save_env "$CRED_FILE" CF_API_TOKEN CF_ACCOUNT_ID CF_ZONE_ID DOMAIN ACCESS_EMAIL HC_API_KEY \
+    TS_OAUTH_CLIENT_ID TS_OAUTH_CLIENT_SECRET TS_TAG TS_OAUTH_DECLINED
+}
+
+# =====================================================================
+# Tailscale : client OAuth (optionnel)
+# =====================================================================
+ts_access_token() {
+  curl -fsS -d "client_id=$TS_OAUTH_CLIENT_ID" -d "client_secret=$TS_OAUTH_CLIENT_SECRET" \
+    https://api.tailscale.com/api/v2/oauth/token | jq -r '.access_token // empty'
+}
+
+# Génère une auth key à usage unique, préapprouvée, non éphémère, avec le tag des machines.
+ts_mint_authkey() {
+  local token body
+  token=$(ts_access_token) || true
+  [ -n "$token" ] || die "client OAuth Tailscale refusé (identifiants révoqués ?). Relance « homeserver setup --reconfigure »."
+  body=$(jq -n --arg tag "$TS_TAG" --arg d "homeserver $HOST_NAME" \
+    '{capabilities:{devices:{create:{reusable:false, ephemeral:false, preauthorized:true, tags:[$tag]}}},
+      expirySeconds:3600, description:($d | gsub("[^A-Za-z0-9 -]"; "-") | .[0:50])}')
+  TS_AUTHKEY=$(curl -fsS -X POST https://api.tailscale.com/api/v2/tailnet/-/keys \
+    -H "Authorization: Bearer $token" -H "Content-Type: application/json" -d "$body" \
+    | jq -r '.key // empty') || true
+  [ -n "$TS_AUTHKEY" ] || die "création de l'auth key impossible : le client OAuth a-t-il le scope « Auth Keys : Write » et le tag $TS_TAG ?"
+  TS_TAGS=$TS_TAG
+}
+
+wizard_tailscale() {
+  load_env "$CRED_FILE"
+  if [ -n "${TS_OAUTH_CLIENT_ID:-}" ] && [ "$RECONFIGURE" -eq 0 ]; then
+    ok "Client OAuth Tailscale enregistré (machines taguées ${TS_TAG:-tag:homeserver})"
+    return 0
+  fi
+  if [ "${TS_OAUTH_DECLINED:-0}" = "1" ] && [ "$RECONFIGURE" -eq 0 ]; then
+    return 0
+  fi
+
+  step "Tailscale : client OAuth (optionnel, recommandé)"
+  cat << 'TXT'
+    Avec un client OAuth, homeserver génère lui-même la clé de connexion de chaque
+    nouvelle machine, et lui donne le tag « tag:homeserver » :
+      • plus de clé à créer à la main dans la console ;
+      • expiration de la clé de la machine désactivée d'office (machines taguées).
+    Sans client OAuth, une auth key te sera demandée à chaque nouvelle machine.
+
+    Mise en place (console Tailscale, une seule fois) :
+      1. Access controls : déclare le tag dans la politique
+           "tagOwners": { "tag:homeserver": ["autogroup:admin"] }
+      2. Settings > Trust credentials (OAuth clients) > Generate
+           scope « Keys > Auth Keys : Write », tag « tag:homeserver »
+
+TXT
+  if ! confirm "Configurer un client OAuth Tailscale ?" o; then
+    TS_OAUTH_DECLINED=1
+    save_credentials
+    info "OK : une auth key te sera demandée quand une machine n'est pas connectée."
+    return 0
+  fi
+  ask TS_TAG "Tag des machines" "${TS_TAG:-tag:homeserver}"
+  ask_secret TS_OAUTH_CLIENT_ID "Client ID"
+  ask_secret TS_OAUTH_CLIENT_SECRET "Client secret"
+  info "Vérification…"
+  [ -n "$(ts_access_token || true)" ] || die "client OAuth refusé : vérifie l'ID et le secret."
+  TS_OAUTH_DECLINED=0
+  save_credentials
+  ok "Client OAuth Tailscale valide"
 }
 
 # =====================================================================
@@ -215,8 +286,14 @@ preflight() {
     ok "Tailscale déjà connecté"
   else
     warn "Tailscale n'est pas encore connecté."
-    info "Crée une clé : console Tailscale > Settings > Keys > Generate auth key (usage unique)."
-    ask_secret TS_AUTHKEY "Auth key Tailscale"
+    TS_NEED_AUTH=1
+    if [ -n "${TS_OAUTH_CLIENT_ID:-}" ]; then
+      info "Une clé à usage unique sera générée via le client OAuth (tag ${TS_TAG})."
+    else
+      info "Crée une clé : console Tailscale > Settings > Keys > Generate auth key"
+      info "(usage unique, non éphémère). Pour l'automatiser : « homeserver setup --reconfigure » (OAuth)."
+      ask_secret TS_AUTHKEY "Auth key Tailscale"
+    fi
   fi
 }
 
@@ -448,6 +525,11 @@ ansible_stage() {
   local trigger_url=$1 tunnel_token=$2 poll_token=$3
   step "Configuration du Mac"
 
+  if [ "$TS_NEED_AUTH" -eq 1 ] && [ -n "${TS_OAUTH_CLIENT_ID:-}" ]; then
+    plan_line create "connexion au tailnet de « $HOST_NAME » (clé à usage unique générée via OAuth, $TS_TAG)"
+    ts_mint_authkey
+  fi
+
   local vars="$HS_CACHE_DIR/ansible-vars.json" become="$HS_CACHE_DIR/become.pw" pw
   CLEANUP_FILES+=("$vars" "$become")
   ( umask 077
@@ -460,10 +542,12 @@ ansible_stage() {
       --arg trigger_url "$trigger_url" \
       --arg hc_url "$HC_URL" \
       --arg ts_authkey "$TS_AUTHKEY" \
+      --arg ts_tags "$TS_TAGS" \
       '{hs_host_name:$host, hs_set_hostname:$set_hostname,
         hs_ssh_keys: ($keys | split("\n") | map(select(test("^(ssh-|ecdsa-|sk-)")))),
         hs_tunnel_token:$tunnel_token, hs_poll_token:$poll_token,
-        hs_trigger_url:$trigger_url, hs_hc_ping_url:$hc_url, hs_ts_authkey:$ts_authkey}' > "$vars"
+        hs_trigger_url:$trigger_url, hs_hc_ping_url:$hc_url, hs_ts_authkey:$ts_authkey,
+        hs_ts_tags:$ts_tags}' > "$vars"
   )
 
   ask_secret pw "Mot de passe de ta session (sudo)"
@@ -540,7 +624,7 @@ summary() {
       Sonde       : healthchecks.io, check « $HOST_NAME »
 
     À faire une fois
-      • Console Tailscale : désactive l'expiration de la clé de « $HOST_NAME ».
+      • Console Tailscale : $(if [ -n "$TS_TAGS" ]; then echo "rien à faire, machine taguée $TS_TAGS (pas d'expiration de clé)."; else echo "désactive l'expiration de la clé de « $HOST_NAME » si ce n'est pas déjà fait."; fi)
       • Teste un redémarrage avec déverrouillage FileVault en SSH depuis ton réseau local.
 
     Plus tard : « homeserver update » pour appliquer les nouvelles versions du repo.
@@ -555,6 +639,7 @@ cmd_setup() {
   info "Chaque étape affiche ce qui va changer et attend ta confirmation."
   ensure_deps
   wizard_credentials
+  wizard_tailscale
   wizard_host
   preflight
   run_all
