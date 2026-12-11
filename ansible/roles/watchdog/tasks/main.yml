@@ -1,5 +1,6 @@
 - name: Interface Wi-Fi
-  ansible.builtin.shell: networksetup -listallhardwareports | awk '/Hardware Port: Wi-Fi/{getline; print $2; exit}'
+  ansible.builtin.shell: >-
+    networksetup -listallhardwareports | awk '/Hardware Port: Wi-Fi/{getline; print $2; exit}'
   register: hw_wifi
   changed_when: false
 
