@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # homeserver — installeur en une commande
 #
-#   curl -fsSL https://raw.githubusercontent.com/Azurioh/homeserver/main/install.sh | bash
+#   curl -fsSL https://homeserver.alancunin.fr | bash
+#
+# (redirection Cloudflare vers https://raw.githubusercontent.com/Azurioh/homeserver/main/install.sh)
 #
 # Télécharge le repo dans /opt/homeserver, installe la commande `homeserver`
 # puis lance l'assistant de configuration.
